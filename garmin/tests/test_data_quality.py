@@ -730,6 +730,66 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["system"], 0)
         self.assertTrue(all(item["ok"] for item in lane["results"]))
 
+    def _two_athlete_deep_run(self, *, synthetic_night, peer_night):
+        """รันสาย deep กับทีม 2 คน: ทุกวันครบ ยกเว้นคืนล่าสุดตามที่กำหนด"""
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM fact_daily_wellness")
+        conn.execute("INSERT INTO dim_athlete VALUES (2, 'peer')")
+        today = date(2026, 8, 9)
+        # insert_complete_day เขียน athlete_id = 1 เสมอ → ใส่ของ peer ก่อนแล้วย้ายไป id 2
+        for last_night, move_to_peer in ((peer_night, True), (synthetic_night, False)):
+            for offset in range(1, 32):
+                insert_complete_day(conn, today - timedelta(days=offset),
+                                    **(last_night if offset == 1 else {}))
+            if move_to_peer:
+                conn.execute("UPDATE fact_daily_wellness SET athlete_id = 2")
+        conn.commit()
+        conn.close()
+        lane_dir = self.temp_dir / "sync_lane"
+        lane_dir.mkdir(exist_ok=True)
+        lane_path = lane_dir / "deep.json"
+        lane_path.write_text(json.dumps({
+            "run_at": "2026-08-09T10:30:00",
+            "lane": "deep",
+            "results": [{"slug": "synthetic", "ok": True, "reason": "ok", "warnings": []}],
+        }), encoding="utf-8")
+        previous = drift.use_data_dir(self.temp_dir)
+        self.addCleanup(drift.use_data_dir, previous)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = drift.main([
+                "--today", "2026-08-09", "--json", "--record-deep-status"
+            ])
+        lane = json.loads(lane_path.read_text(encoding="utf-8"))
+        return exit_code, json.loads(output.getvalue()), lane
+
+    NO_SLEEP = {"sleep_score": None, "hrv_last_night": None, "avg_sleep_respiration": None}
+
+    def test_one_athlete_not_wearing_watch_overnight_does_not_fail_deep_lane(self):
+        """22 พ.ย. 69 แดงไม่ใส่นาฬิกานอนคืนเดียว สาย deep แดงค้าง 4 สัปดาห์
+        ทั้งที่การนอนของคนอื่นเข้าครบ = parser ใช้ได้ ไม่มีอะไรในระบบให้แก้"""
+        exit_code, payload, lane = self._two_athlete_deep_run(
+            synthetic_night=self.NO_SLEEP, peer_night={},
+        )
+
+        self.assertEqual(
+            [f["kind"] for f in payload["findings"]], ["partial_snapshot"]
+        )
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(payload["summary"]["system"], 0)
+        self.assertEqual(payload["summary"]["athlete_side"], 1)
+        self.assertTrue(all(item["ok"] for item in lane["results"]))
+
+    def test_whole_team_losing_overnight_data_still_fails_deep_lane(self):
+        """ทุกคนหายพร้อมกัน = สงสัย parser/endpoint ต้องยังแดง"""
+        exit_code, payload, lane = self._two_athlete_deep_run(
+            synthetic_night=self.NO_SLEEP, peer_night=self.NO_SLEEP,
+        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(payload["summary"]["system"], 2)
+        self.assertTrue(any(r.get("reason") == "drift" for r in lane["results"]))
+
     def test_check_drift_unknown_explicit_athlete_is_an_error(self):
         previous = drift.use_data_dir(self.temp_dir)
         self.addCleanup(drift.use_data_dir, previous)
