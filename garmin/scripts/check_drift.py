@@ -139,23 +139,67 @@ def collect(conn: sqlite3.Connection, rows, *, today=None):
     return athletes, all_findings
 
 
-def is_athlete_side_only(finding: dict) -> bool:
+# ช่องที่มาจากการนอน — ว่างเมื่อนักกีฬาไม่ได้ใส่นาฬิกานอน แม้กลางวันจะเข้าครบ
+OVERNIGHT_FIELDS = frozenset({
+    "sleep_score", "sleep_duration_sec", "deep_sleep_sec", "light_sleep_sec",
+    "rem_sleep_sec", "awake_sec", "hrv_last_night", "hrv_weekly_avg", "hrv_status",
+    "bb_at_wake", "bb_during_sleep", "avg_sleep_respiration",
+})
+
+
+def _overnight_fields(finding: dict) -> list:
+    """ช่องการนอนที่ finding นี้พูดถึง หรือ [] ถ้ามีช่องอื่นปน/เป็นชนิดอื่น"""
+    if finding.get("table") != "wellness":
+        return []
+    if finding.get("kind") == "partial_snapshot":
+        fields = list(finding.get("missing") or [])
+    elif finding.get("kind") == "drift":
+        fields = [part.strip() for part in str(finding.get("field", "")).split(",")]
+    else:
+        return []
+    return fields if fields and set(fields) <= OVERNIGHT_FIELDS else []
+
+
+def _peer_has_field(athletes, slug: str, field: str) -> bool:
+    """มีเพื่อนร่วมทีมอย่างน้อยหนึ่งคนที่ช่องนี้เข้าปกติในช่วง 7 วันล่าสุด"""
+    for athlete in athletes:
+        if athlete.get("slug") == slug:
+            continue
+        flagged = any(field in _overnight_fields(f) for f in athlete.get("findings", []))
+        if flagged:
+            continue
+        for item in athlete.get("coverage", []):
+            if (item.get("table") == "wellness" and item.get("field") == field
+                    and (item.get("short") or (0, 0))[0] > 0):
+                return True
+    return False
+
+
+def is_athlete_side_only(finding: dict, athletes=()) -> bool:
     """True เมื่อ finding นี้แก้ที่ตัวนักกีฬา ไม่ใช่ที่ระบบ
 
-    "นาฬิกาไม่ได้ sync ทั้งวัน" ไม่ใช่ความล้มเหลวของสาย deep — แต่ deep รันเดือนละ
-    ครั้ง ถ้าปล่อยให้มันตีสายเป็น failed สถานะแดงจะค้างบน dashboard ยาว 4 สัปดาห์
-    โดยที่ไม่มีอะไรให้แก้เลย (บทเรียนเดียวกับ sanity warning 5 ส.ค. 69)
-    ส่วน drift / ค่าเกินช่วง / relation ผิด ยังนับเป็นความผิดปกติของระบบเหมือนเดิม
+    deep รันเดือนละครั้ง ถ้าเรื่องฝั่งนักกีฬาตีสายเป็น failed สถานะแดงจะค้าง 4 สัปดาห์
+    โดยไม่มีอะไรให้แก้ และบังความล้มเหลวจริงที่เกิดระหว่างนั้น (บทเรียน 5 ส.ค. 69
+    และ 22 พ.ย. 69 ที่แดงค้างเพราะคืนเดียวที่แดงไม่ใส่นาฬิกานอน)
+
+    ฝั่งนักกีฬามี 2 แบบ:
+    1. นาฬิกาไม่ได้ sync ทั้งวัน (missing_snapshot ระดับ WARNING ไม่มีสัญญาณอุปกรณ์)
+    2. ช่องการนอนหาย/ลดลงเฉพาะคนนี้ ขณะที่เพื่อนร่วมทีมยังมีช่องเดียวกันเข้าปกติ —
+       parser และ endpoint ใช้โค้ดชุดเดียวกันทั้งทีม ถ้าของคนอื่นเข้าได้ แปลว่าไม่ได้พัง
+    ส่วนที่ทั้งทีมหายพร้อมกัน, ค่าเกินช่วง, relation ผิด, ช่องกลางวันหาย ยังนับเป็นระบบ
     """
-    return (
-        finding.get("kind") == "missing_snapshot"
-        and finding.get("level") == "WARNING"
-        and not finding.get("device_signal")
+    if (finding.get("kind") == "missing_snapshot"
+            and finding.get("level") == "WARNING"
+            and not finding.get("device_signal")):
+        return True
+    fields = _overnight_fields(finding)
+    return bool(fields) and all(
+        _peer_has_field(athletes, finding.get("slug"), field) for field in fields
     )
 
 
-def system_findings(findings: list) -> list:
-    return [item for item in findings if not is_athlete_side_only(item)]
+def system_findings(findings: list, athletes=()) -> list:
+    return [item for item in findings if not is_athlete_side_only(item, athletes)]
 
 
 def record_deep_lane_failure(findings: list) -> None:
@@ -257,7 +301,7 @@ def main(argv=None) -> int:
         return 1
 
     # แยก "ระบบต้องได้รับการตรวจ" ออกจาก "นักกีฬาต้อง sync นาฬิกา" ก่อนตัดสินผลรอบ
-    system = system_findings(findings)
+    system = system_findings(findings, athletes)
     athlete_side = len(findings) - len(system)
 
     lane_status_error = None
